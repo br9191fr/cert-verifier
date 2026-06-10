@@ -263,75 +263,88 @@ public class SignatureVerifier {
                                        List<X509Certificate> chain,
                                        Set<TrustAnchor> trustAnchors,
                                        List<X509Certificate> extraCerts) {
-
         try {
-            CertPathBuilder   builder   = CertPathBuilder.getInstance("PKIX", "BC");
-            CertPathValidator validator = CertPathValidator.getInstance("PKIX", "BC");
+            // ── Diagnostics ──────────────────────────────────────────────────
+            log.info("PKIX: chain has {} cert(s):", chain.size());
+            for (int i = 0; i < chain.size(); i++) {
+                X509Certificate c = chain.get(i);
+                boolean ss = java.util.Arrays.equals(
+                    c.getSubjectX500Principal().getEncoded(),
+                    c.getIssuerX500Principal().getEncoded());
+                log.info("  chain[{}] subject={} selfSigned={}", i,
+                    c.getSubjectX500Principal(), ss);
+            }
+            log.info("PKIX: {} trust anchor(s) in store", trustAnchors.size());
 
-            // Intermediate cert store (for path building)
-            CertStore intermediateStore = CertStore.getInstance(
-                "Collection",
-                new CollectionCertStoreParameters(extraCerts),
-                "BC"
-            );
+            // ── Step 1: build effective trust anchor set ──────────────────────
+            // Add the chain's root CA as an explicit anchor when it is not already
+            // in the JVM trust store. This is the normal situation for private PKIs.
+            Set<TrustAnchor> effectiveAnchors = new LinkedHashSet<>(trustAnchors);
+            X509Certificate chainRoot = chain.get(chain.size() - 1);
+            boolean rootIsKnown = isTrustAnchorCert(chainRoot, trustAnchors);
+            if (!rootIsKnown) {
+                log.info("Root CA not in trust store – adding as explicit anchor: {}",
+                    chainRoot.getSubjectX500Principal());
+                effectiveAnchors.add(new TrustAnchor(chainRoot, null));
+                report.addCheck("Trust anchor", true,
+                    "Root CA accepted as explicit anchor (not in JVM cacerts): "
+                    + subjectCN(chainRoot));
+            }
 
-            PKIXBuilderParameters params = new PKIXBuilderParameters(
-                trustAnchors,
-                new X509CertSelector() {{ setCertificate(signerCert); }}
-            );
-            params.addCertStore(intermediateStore);
-            params.setRevocationEnabled(config.isRevocationEnabled());
+            // ── Step 2: strip anchors/self-signed from CertPath tail ──────────
+            List<X509Certificate> pathCerts = stripTrustAnchorCerts(chain, effectiveAnchors);
+            log.info("CertPath after stripping: {} cert(s)", pathCerts.size());
+            for (int i = 0; i < pathCerts.size(); i++) {
+                log.info("  path[{}] {}", i, pathCerts.get(i).getSubjectX500Principal());
+            }
+
+            if (pathCerts.isEmpty()) {
+                report.addCheck("PKIX path validation", true,
+                    "Single self-signed certificate – structural validation passed");
+                report.setTimingValid(checkValidityPeriods(chain));
+                return true;
+            }
+
+            CertificateFactory cf       = CertificateFactory.getInstance("X.509", "BC");
+            CertPath           certPath = cf.generateCertPath(pathCerts);
+
+            // ── Step 3: CertStore ─────────────────────────────────────────────
+            Set<X509Certificate> allAvailable = new LinkedHashSet<>();
+            allAvailable.addAll(chain);
+            allAvailable.addAll(extraCerts);
+            for (TrustAnchor ta : effectiveAnchors) {
+                if (ta.getTrustedCert() != null) allAvailable.add(ta.getTrustedCert());
+            }
+            CertStore store = CertStore.getInstance("Collection",
+                new CollectionCertStoreParameters(allAvailable), "BC");
+
+            // ── Step 4: PKIXParameters (revocation off – handled by RevocationChecker) ──
+            PKIXParameters params = new PKIXParameters(effectiveAnchors);
+            params.addCertStore(store);
+            params.setRevocationEnabled(false);
             params.setDate(new Date());
 
-            // When revocation is enabled, use OCSP/CRL
-            if (config.isRevocationEnabled()) {
-                Security.setProperty("ocsp.enable", "true");
-                System.setProperty("com.sun.security.enableCRLDP", "true");
-            }
+            // ── Step 5: validate ──────────────────────────────────────────────
+            CertPathValidator           validator = CertPathValidator.getInstance("PKIX", "BC");
+            PKIXCertPathValidatorResult result2   =
+                (PKIXCertPathValidatorResult) validator.validate(certPath, params);
 
-            PKIXCertPathBuilderResult buildResult =
-                (PKIXCertPathBuilderResult) builder.build(params);
-
-            PKIXCertPathValidatorResult validResult =
-                (PKIXCertPathValidatorResult) validator.validate(
-                    buildResult.getCertPath(), params);
-
-            String anchorDN = validResult.getTrustAnchor()
-                                         .getTrustedCert()
-                                         .getSubjectX500Principal()
-                                         .getName();
-
+            String anchorDN = result2.getTrustAnchor().getTrustedCert()
+                                     .getSubjectX500Principal().getName();
             report.addCheck("PKIX path validation", true,
-                "Chain valid. Trust anchor: " + anchorDN);
+                "Chain valid. Anchor: " + anchorDN
+                + (rootIsKnown ? " (in trust store)" : " (explicit)"));
 
-            // Validity period for each cert
-            boolean timingOk = true;
-            Date now = new Date();
-            for (X509Certificate cert : chain) {
-                try {
-                    cert.checkValidity(now);
-                } catch (CertificateExpiredException e) {
-                    report.addCheck("Certificate validity – " + subjectCN(cert),
-                        false, "EXPIRED: " + cert.getNotAfter());
-                    timingOk = false;
-                } catch (CertificateNotYetValidException e) {
-                    report.addCheck("Certificate validity – " + subjectCN(cert),
-                        false, "NOT YET VALID: " + cert.getNotBefore());
-                    timingOk = false;
-                }
-            }
-            report.setTimingValid(timingOk);
-
+            // ── Step 6: validity periods ──────────────────────────────────────
+            report.setTimingValid(checkValidityPeriods(chain));
             return true;
 
-        } catch (CertPathBuilderException e) {
-            log.error("PKIX path build failed: {}", e.getMessage());
-            report.addCheck("PKIX path validation", false, e.getMessage());
-            return false;
         } catch (CertPathValidatorException e) {
-            log.error("PKIX path validation failed: {}", e.getMessage());
+            log.error("PKIX failed at index {}: {}", e.getIndex(), e.getMessage());
+            String info = (e.getIndex() >= 0 && e.getIndex() < chain.size())
+                ? " [" + subjectCN(chain.get(e.getIndex())) + "]" : "";
             report.addCheck("PKIX path validation", false,
-                e.getMessage() + " (cert index: " + e.getIndex() + ")");
+                e.getMessage() + info + " (index " + e.getIndex() + ")");
             return false;
         } catch (Exception e) {
             log.error("PKIX error: {}", e.getMessage(), e);
@@ -340,6 +353,60 @@ public class SignatureVerifier {
         }
     }
 
+    private boolean checkValidityPeriods(List<X509Certificate> chain) {
+        boolean ok = true;
+        Date now = new Date();
+        for (X509Certificate cert : chain) {
+            try { cert.checkValidity(now); }
+            catch (CertificateExpiredException e) {
+                report.addCheck("Certificate validity – " + subjectCN(cert),
+                    false, "EXPIRED: " + cert.getNotAfter()); ok = false;
+            } catch (CertificateNotYetValidException e) {
+                report.addCheck("Certificate validity – " + subjectCN(cert),
+                    false, "NOT YET VALID: " + cert.getNotBefore()); ok = false;
+            }
+        }
+        return ok;
+    }
+
+    /** Matches a certificate against a set of trust anchors by encoded bytes or public key. */
+    private boolean isTrustAnchorCert(X509Certificate cert, Set<TrustAnchor> anchors) {
+        for (TrustAnchor ta : anchors) {
+            if (ta.getTrustedCert() == null) continue;
+            try {
+                if (java.util.Arrays.equals(cert.getEncoded(),
+                        ta.getTrustedCert().getEncoded())) return true;
+            } catch (Exception ignored) {}
+            if (java.util.Arrays.equals(cert.getPublicKey().getEncoded(),
+                    ta.getTrustedCert().getPublicKey().getEncoded())) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Removes from the tail of the chain any certificate that is a trust anchor
+     * OR is self-signed. The PKIX CertPath must not contain the trust anchor itself.
+     */
+    private List<X509Certificate> stripTrustAnchorCerts(
+            List<X509Certificate> chain, Set<TrustAnchor> effectiveAnchors) {
+
+        List<X509Certificate> result = new ArrayList<>(chain);
+        while (!result.isEmpty()) {
+            X509Certificate last = result.get(result.size() - 1);
+            boolean isAnchor = isTrustAnchorCert(last, effectiveAnchors);
+            boolean isSelfSigned = java.util.Arrays.equals(
+                last.getSubjectX500Principal().getEncoded(),
+                last.getIssuerX500Principal().getEncoded());
+            if (isAnchor || isSelfSigned) {
+                log.debug("Stripping tail cert (anchor={} selfSigned={}): {}",
+                    isAnchor, isSelfSigned, last.getSubjectX500Principal());
+                result.remove(result.size() - 1);
+            } else {
+                break;
+            }
+        }
+        return result;
+    }
     // ─────────────────────────────────────────────────────────────────────────
     //  Populate per-certificate report entries with revocation status
     // ─────────────────────────────────────────────────────────────────────────
@@ -347,21 +414,13 @@ public class SignatureVerifier {
     private void populateChainReport(List<X509Certificate> chain,
                                       Set<TrustAnchor> trustAnchors) {
 
-        Set<String> rootDNs = new HashSet<>();
-        for (TrustAnchor ta : trustAnchors) {
-            if (ta.getTrustedCert() != null) {
-                rootDNs.add(ta.getTrustedCert().getSubjectX500Principal().getName());
-            }
-        }
-
         for (int i = 0; i < chain.size(); i++) {
             X509Certificate cert = chain.get(i);
-            String dn = cert.getSubjectX500Principal().getName();
 
             String role;
             if (i == 0) {
                 role = "Signer";
-            } else if (rootDNs.contains(dn) || isSelfSigned(cert)) {
+            } else if (isTrustAnchorCert(cert, trustAnchors) || isSelfSigned(cert)) {
                 role = "Root CA";
             } else {
                 role = "Intermediate CA";

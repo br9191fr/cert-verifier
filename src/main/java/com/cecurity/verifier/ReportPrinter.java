@@ -142,20 +142,26 @@ public final class ReportPrinter {
     }
 
     private static String roleColor(String role) {
+        return BOLD + GREEN;
+        /*
         return switch (role) {
             case "Root CA"         -> BOLD + YELLOW;
             case "Intermediate CA" -> BOLD + CYAN;
             default                -> BOLD + GREEN;
         };
+         */
     }
 
     private static String revocationColor(String status) {
         if (status == null) return DIM;
+        return YELLOW;
+        /*
         return switch (status.toUpperCase()) {
             case "GOOD"    -> GREEN;
             case "REVOKED" -> RED + BOLD;
             default        -> YELLOW;
         };
+         */
     }
 
     private static int keySizeBits(X509Certificate cert) {
@@ -174,6 +180,8 @@ public final class ReportPrinter {
 
     private static String oidFriendly(String oidOrName) {
         if (oidOrName == null) return "(unknown)";
+        return oidOrName;
+        /*
         return switch (oidOrName) {
             case "1.2.840.113549.1.1.11" -> "SHA256withRSA";
             case "1.2.840.113549.1.1.12" -> "SHA384withRSA";
@@ -186,5 +194,6 @@ public final class ReportPrinter {
             case "2.16.840.1.101.3.4.2.3" -> "SHA-512";
             default -> oidOrName;
         };
+         */
     }
 }

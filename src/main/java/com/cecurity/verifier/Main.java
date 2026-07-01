@@ -6,7 +6,6 @@ import org.slf4j.LoggerFactory;
 import picocli.CommandLine;
 import picocli.CommandLine.Command;
 import picocli.CommandLine.Option;
-import picocli.CommandLine.Parameters;
 
 import java.io.File;
 import java.security.Security;
@@ -28,8 +27,8 @@ import java.util.concurrent.Callable;
     name        = "sig-verifier",
     mixinStandardHelpOptions = true,
     version     = "1.0.0",
-    description = "Full cryptographic verification of a detached CMS/PKCS#7 signature " +
-                  "with complete certificate chain validation (PKIX, OCSP, CRL)."
+    description = "Full cryptographic verification of a detached CMS/PKCS#7 or XAdES " +
+                  "XML signature with complete certificate chain validation (PKIX, OCSP, CRL)."
 )
 public class Main implements Callable<Integer> {
 
@@ -65,6 +64,11 @@ public class Main implements Callable<Integer> {
             description = "Print full certificate details for each chain element.")
     private boolean verbose;
 
+    @Option(names = {"--xades"},
+            description = "Treat the signature file as a detached XAdES XML signature " +
+                          "instead of a CMS/PKCS#7 .p7s file.")
+    private boolean xades;
+
     // -------------------------------------------------------------------------
 
     public static void main(String[] args) {
@@ -89,8 +93,14 @@ public class Main implements Callable<Integer> {
             .verbose(verbose)
             .build();
 
-        SignatureVerifier verifier = new SignatureVerifier(config);
-        VerificationReport report  = verifier.verify();
+        VerificationReport report;
+        if (xades) {
+            log.info("Mode: XAdES detached XML signature");
+            report = new XadesVerifier(config).verify();
+        } else {
+            log.info("Mode: CMS/PKCS#7 detached signature");
+            report = new SignatureVerifier(config).verify();
+        }
 
         ReportPrinter.print(report);
 
